@@ -4,53 +4,185 @@ declare(strict_types = 1);
 
 namespace Wolfcode\RateLimiting\Driver;
 
-use Wolfcode\RateLimiting\Common\Constant;
+use Wolfcode\RateLimiting\Contracts\Store;
 
-final class RedisHelper
+final class RedisHelper implements Store
 {
+    /**
+     * Atomically: read the current counter -> increment if below the limit ->
+     * set the TTL on first increment.
+     *
+     * Returns {count, ttl, allowed}. Once the limit is reached the counter is no
+     * longer incremented, so it cannot grow without bound. Also repairs legacy
+     * keys that have no TTL (ttl < 0).
+     */
+    private const HIT_SCRIPT = <<<LUA
+local limit = tonumber(ARGV[2])
+local current = tonumber(redis.call('GET', KEYS[1]) or '0') or 0
+
+if current >= limit then
+    local ttl = redis.call('TTL', KEYS[1])
+    if ttl < 0 then
+        ttl = tonumber(ARGV[1])
+        redis.call('EXPIRE', KEYS[1], ttl)
+    end
+    return {current, ttl, 0}
+end
+
+current = redis.call('INCR', KEYS[1])
+local ttl = redis.call('TTL', KEYS[1])
+if ttl < 0 then
+    ttl = tonumber(ARGV[1])
+    redis.call('EXPIRE', KEYS[1], ttl)
+end
+
+return {current, ttl, 1}
+LUA;
+
+    /** @var array<string, self> */
+    private static array $instances = [];
+
     private \Redis $redis;
 
+    private bool $persistent = false;
+
+    /**
+     * @param array{
+     *     host?: string,
+     *     port?: int,
+     *     password?: string|null,
+     *     database?: int|null,
+     *     timeout?: float,
+     *     read_timeout?: float,
+     *     persistent?: bool,
+     *     persistent_id?: string
+     * }|null $config
+     */
     public function __construct(?array $config = null)
     {
-        if (empty($config['host'])) $config['host'] = '127.0.0.1';
-        if (empty($config['port'])) $config['port'] = 6379;
-        if (empty($config['expire'])) $config['expire'] = 0;
-        if (empty($config['prefix'])) $config['prefix'] = Constant::RATE_KEY_PREFIX;
+        $config ??= [];
+
+        $host         = (string) ($config['host'] ?? '');
+        $port         = (int) ($config['port'] ?? 0);
+        $host         = $host !== '' ? $host : '127.0.0.1';
+        $isSocket     = str_starts_with($host, '/');
+        $port         = $isSocket ? 0 : ($port > 0 ? $port : 6379);
+        $password     = $config['password'] ?? null;
+        $database     = isset($config['database']) ? (int) $config['database'] : null;
+        $timeout      = (float) ($config['timeout'] ?? 1.0);
+        $readTimeout  = (float) ($config['read_timeout'] ?? $timeout);
+        $persistent       = filter_var($config['persistent'] ?? false, FILTER_VALIDATE_BOOLEAN);
+        $this->persistent = $persistent;
+        $persistentId     = $config['persistent_id'] ?? null;
+        if ($persistentId === null || $persistentId === '') {
+            // Different databases must use different persistent connection ids,
+            // otherwise their SELECT state would leak into each other.
+            $persistentId = 'wolfcode-rate-limiting:' . $host . ':' . $port . ':' . ($database ?? 0);
+        } else {
+            $persistentId = (string) $persistentId;
+        }
+
         try {
             $this->redis = new \Redis();
-            $this->redis->connect($config['host'], $config['port']);
-            if (!empty($config['password'])) $this->redis->auth($config['password']);
-            if (!empty($config['database'])) $this->redis->select($config['database']);
-        }catch (\RedisException $e) {
-            error_log("Redis connection error: " . $e->getMessage());
+            if ($persistent) {
+                $this->redis->pconnect($host, $port, $timeout, $persistentId, 0, $readTimeout);
+            } else {
+                $this->redis->connect($host, $port, $timeout, null, 0, $readTimeout);
+            }
+            if ($password !== null && $password !== '') {
+                $this->redis->auth($password);
+            }
+            if ($database !== null) {
+                $this->redis->select($database);
+            }
+        } catch (\RedisException $e) {
+            error_log('Redis connection error: ' . $e->getMessage());
             throw $e;
         }
     }
 
-    public function __destruct()
+    /**
+     * Reuse the Redis connection for the same configuration instead of opening
+     * a new connection for every rate limit check.
+     */
+    public static function instance(?array $config = null): self
     {
-        if ($this->redis) $this->redis->close();
+        $config ??= [];
+
+        $host        = (string) ($config['host'] ?? '');
+        $host        = $host !== '' ? $host : '127.0.0.1';
+        $port        = (int) ($config['port'] ?? 0);
+        $port        = str_starts_with($host, '/') ? 0 : ($port > 0 ? $port : 6379);
+        $timeout     = (float) ($config['timeout'] ?? 1.0);
+        $readTimeout = (float) ($config['read_timeout'] ?? $timeout);
+
+        $identity = md5(serialize([
+            $host,
+            $port,
+            $config['password'] ?? null,
+            isset($config['database']) ? (int) $config['database'] : null,
+            $timeout,
+            $readTimeout,
+            filter_var($config['persistent'] ?? false, FILTER_VALIDATE_BOOLEAN),
+            $config['persistent_id'] ?? null,
+        ]));
+
+        return self::$instances[$identity] ??= new self($config);
     }
 
     /**
-     * 设置键值对
-     * @param string $key 键
-     * @param mixed $value 值
-     * @param int|null $expire 过期时间（秒），默认为 null 表示不过期
+     * Clear the in-process connection cache (mainly for tests).
+     */
+    public static function flushInstances(): void
+    {
+        self::$instances = [];
+    }
+
+    public function __destruct()
+    {
+        // Persistent connections are managed by the PHP process. Closing one
+        // explicitly could affect other instances sharing the same connection.
+        if (isset($this->redis) && !$this->persistent) {
+            $this->redis->close();
+        }
+    }
+
+    /**
+     * @return array{count: int, ttl: int, allowed: bool}
+     */
+    public function hit(string $key, int $seconds, int $limit): array
+    {
+        $result = $this->evalScript(self::HIT_SCRIPT, [$key, $seconds, $limit]);
+
+        return [
+            'count'   => (int) ($result[0] ?? 0),
+            'ttl'     => (int) ($result[1] ?? 0),
+            'allowed' => (int) ($result[2] ?? 0) === 1,
+        ];
+    }
+
+    /**
+     * Set a key/value pair.
+     * @param string $key Key
+     * @param mixed $value Value
+     * @param int|null $expire TTL in seconds; null means no expiration
      * @return bool
      */
     public function set(string $key, mixed $value, ?int $expire = null): bool
     {
         if ($expire === null) {
-            return $this->redis->set($key, $value);
-        }else {
-            return $this->redis->setex($key, $expire, $value);
+            return (bool) $this->redis->set($key, $value);
         }
+        if ($expire < 1) {
+            throw new \InvalidArgumentException('Expire time must be greater than or equal to 1.');
+        }
+
+        return (bool) $this->redis->setex($key, $expire, $value);
     }
 
     /**
-     * 获取键对应的值
-     * @param string $key 键
+     * Get the value of a key.
+     * @param string $key Key
      * @return mixed
      */
     public function get(string $key)
@@ -59,43 +191,73 @@ final class RedisHelper
     }
 
     /**
-     * 删除指定的键
-     * @param string|array $keys 单个键或键数组
-     * @return int 删除的键的数量
+     * Delete the given key(s).
+     * @param string|array $keys A single key or an array of keys
+     * @return int Number of deleted keys
      */
     public function delete(string|array $keys): int
     {
-        return $this->redis->del($keys);
+        return (int) $this->redis->del($keys);
     }
 
     /**
-     * 判断键是否存在
-     * @param string $key 键
+     * Check whether a key exists.
+     * @param string $key Key
      * @return bool
      */
     public function exists(string $key): bool
     {
-        return $this->redis->exists($key);
+        return (bool) $this->redis->exists($key);
     }
 
     /**
-     * 给键设置过期时间
-     * @param string $key 键
-     * @param int $expire 过期时间（秒）
+     * Set the TTL of a key.
+     * @param string $key Key
+     * @param int $expire TTL in seconds
      * @return bool
      */
     public function expire(string $key, int $expire): bool
     {
-        return $this->redis->expire($key, $expire);
+        return (bool) $this->redis->expire($key, $expire);
     }
 
     /**
-     * 对键的值进行自增操作
-     * @param string $key 键
-     * @return int 自增后的值
+     * Increment the value of a key.
+     * @param string $key Key
+     * @return int Value after increment
      */
     public function incr(string $key): int
     {
-        return $this->redis->incr($key);
+        return (int) $this->redis->incr($key);
+    }
+
+    /**
+     * @param array<int, int|string> $args
+     * @return array<int, int>
+     */
+    private function evalScript(string $script, array $args): array
+    {
+        static $shas = [];
+
+        $sha = $shas[$script] ??= sha1($script);
+        $result = false;
+
+        try {
+            $result = $this->redis->evalSha($sha, $args, 1);
+        } catch (\RedisException $e) {
+            if (!str_contains($e->getMessage(), 'NOSCRIPT')) {
+                throw $e;
+            }
+        }
+
+        if ($result === false) {
+            $result = $this->redis->eval($script, $args, 1);
+        }
+
+        if (!is_array($result)) {
+            throw new \RedisException('Unexpected response from rate limiting script.');
+        }
+
+        return $result;
     }
 }

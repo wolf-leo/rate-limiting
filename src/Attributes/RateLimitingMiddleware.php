@@ -11,11 +11,27 @@ final class RateLimitingMiddleware
 {
     /**
      * RateLimiter constructor.
-     * @param mixed $key Key
-     * @param int $seconds 过期时间（秒）
-     * @param int $limit 时间内最大请求次数
-     * @param string $message 提示语
-     * @param array $args 额外参数
+     * @param mixed $key Key: a string or a callable array (e.g. [Some::class, 'getIp'])
+     * @param int $seconds Window length in seconds, must be >= 1
+     * @param int $limit Maximum requests per window, must be >= 1
+     * @param string $message Message returned when the limit is exceeded
+     * @param array $args Extra arguments passed to the key callback
      */
-    public function __construct(public mixed $key, public int $seconds = 1, public int $limit = 1, public string $message = '请求过于频繁', public array $args = []) {}
+    public function __construct(
+        public mixed $key,
+        public int $seconds = 1,
+        public int $limit = 1,
+        public string $message = 'Too many requests',
+        public array $args = []
+    ) {
+        if ($seconds < 1) {
+            throw new \InvalidArgumentException('Rate limit seconds must be greater than or equal to 1.');
+        }
+        if ($limit < 1) {
+            throw new \InvalidArgumentException('Rate limit limit must be greater than or equal to 1.');
+        }
+        if ($key === '' || $key === []) {
+            throw new \InvalidArgumentException('Rate limit key cannot be empty.');
+        }
+    }
 }
